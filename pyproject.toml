@@ -1,0 +1,17 @@
+[project]
+name = "explanation-guided-learning"
+version = "0.1.0"
+description = "Bike rental prediction with a PyTorch DNN and SHAP explanations"
+readme = "README.md"
+requires-python = ">=3.13"
+dependencies = [
+    "ipykernel>=7.4.0",
+    "jupyter>=1.1.1",
+    "matplotlib>=3.11.2",
+    "numpy>=2.5.5",
+    "pandas>=3.1.2",
+    "requests>=2.34.2",
+    "scikit-learn>=1.9.1",
+    "shap>=0.54.1",
+    "torch>=2.15.0",
+]
