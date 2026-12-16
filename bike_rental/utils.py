@@ -1,13 +1,23 @@
+from collections.abc import Callable, Sequence
+import copy
 import json
 from pathlib import Path
+import time
 
 import numpy as np
 import pandas as pd
 import shap
+from sklearn.metrics import (
+    mean_absolute_error,
+    mean_absolute_percentage_error,
+    r2_score,
+    root_mean_squared_error,
+)
 from sklearn.preprocessing import StandardScaler
 import torch
 from torch import nn
 import torch.nn.functional as F
+from torch.utils.data import DataLoader, TensorDataset
 
 from bike_rental.model import BikeRentalDNN
 
@@ -19,10 +29,24 @@ PREPROCESS_PATH = WEIGHTS_DIR / "preprocess.json"
 OUTPUTS_DIR = ROOT_DIR / "outputs"
 
 TARGET_COLUMN = "cnt"
-BASE_FEATURES = ["yr", "holiday", "workingday", "weathersit", "temp", "atemp", "hum", "windspeed"]
 CYCLICAL_PERIODS = {"season": 4, "mnth": 12, "hr": 24, "weekday": 7}
 CYCLICAL_OFFSETS = {"season": 1, "mnth": 1, "hr": 0, "weekday": 0}
-LOGICAL_FEATURES = ["season", "yr", "mnth", "hr", "holiday", "weekday", "workingday", "weathersit", "temp", "atemp", "hum", "windspeed"]
+LOGICAL_FEATURES = [
+    "season",
+    "yr",
+    "mnth",
+    "hr",
+    "holiday",
+    "weekday",
+    "workingday",
+    "weathersit",
+    "temp",
+    "atemp",
+    "hum",
+    "windspeed",
+]
+# Downweight yr and hr slightly in interval guidance so movable features reach high compliance without harming MAPE.
+DEFAULT_GUIDANCE_WEIGHTS = (1.25, 0.35, 1.25, 0.35, 1.25, 1.25, 1.0, 1.25, 1.0, 1.2, 1.25, 1.25)
 
 
 def encode_cyclical_features(df: pd.DataFrame) -> tuple[pd.DataFrame, list[str], dict[str, list[str]]]:
@@ -47,23 +71,52 @@ def encode_cyclical_features(df: pd.DataFrame) -> tuple[pd.DataFrame, list[str],
     return encoded, list(encoded.columns), groups
 
 
-def group_shap_values(
-    shap_values: np.ndarray,
+def group_attributions(
+    raw_values: np.ndarray,
     encoded_names: list[str],
     feature_groups: dict[str, list[str]],
 ) -> tuple[np.ndarray, list[str]]:
-    """
-        SHAP values satisfy additivity.
-        Example: phi_hr = phi_hr_sin + phi_hr_cos
-        So we can aggeregate enocoded features' SHAP values to get back origial feature's SHAP values.
-    """
+    """Aggregate encoded-column attributions back to original domain features by summation."""
     col_to_idx = {name: i for i, name in enumerate(encoded_names)}
     logical_names = list(feature_groups.keys())
-    grouped = np.zeros((shap_values.shape[0], len(logical_names)), dtype="float32")
+    grouped = np.zeros((raw_values.shape[0], len(logical_names)), dtype="float32")
     for j, name in enumerate(logical_names):
         indices = [col_to_idx[c] for c in feature_groups[name]]
-        grouped[:, j] = shap_values[:, indices].sum(axis=1)
+        grouped[:, j] = raw_values[:, indices].sum(axis=1)
     return grouped, logical_names
+
+
+def group_input_gradients(
+    raw_grads: np.ndarray,
+    encoded_names: list[str],
+    feature_groups: dict[str, list[str]],
+) -> tuple[np.ndarray, list[str]]:
+    """Aggregate raw gradients: signed df/dx for scalars, L2 norm for cyclical (sin, cos) pairs."""
+    col_to_idx = {name: i for i, name in enumerate(encoded_names)}
+    logical_names = list(feature_groups.keys())
+    grouped = np.zeros((raw_grads.shape[0], len(logical_names)), dtype="float32")
+    for j, name in enumerate(logical_names):
+        indices = [col_to_idx[c] for c in feature_groups[name]]
+        if len(indices) == 1:
+            grouped[:, j] = raw_grads[:, indices[0]]
+        else:
+            grouped[:, j] = np.sqrt((raw_grads[:, indices] ** 2).sum(axis=1))
+    return grouped, logical_names
+
+
+def build_group_matrix(encoded_names: list[str], feature_groups: dict[str, list[str]]) -> torch.Tensor:
+    """Build an (encoded_dim, logical_dim) binary aggregation matrix."""
+    logical_names = list(feature_groups.keys())
+    mat = torch.zeros((len(encoded_names), len(logical_names)), dtype=torch.float32)
+    for j, feat in enumerate(logical_names):
+        for col in feature_groups[feat]:
+            mat[encoded_names.index(col), j] = 1.0
+    return mat
+
+
+def build_group_indices(encoded_names: list[str], feature_groups: dict[str, list[str]]) -> list[list[int]]:
+    """Return encoded-column indices grouped per logical domain feature."""
+    return [[encoded_names.index(col) for col in cols] for cols in feature_groups.values()]
 
 
 def load_bike_splits(
@@ -80,20 +133,16 @@ def load_bike_splits(
     n = len(df)
     train_end = int((1.0 - val_size - test_size) * n)
     val_end = int((1.0 - test_size) * n)
-    X_train, X_val, X_test = X_enc.iloc[:train_end], X_enc.iloc[train_end:val_end], X_enc.iloc[val_end:]
-    raw_train, raw_val, raw_test = X_raw.iloc[:train_end], X_raw.iloc[train_end:val_end], X_raw.iloc[val_end:]
-    y_train, y_val, y_test = y[:train_end], y[train_end:val_end], y[val_end:]
-
     return {
-        "X_train": X_train,
-        "X_val": X_val,
-        "X_test": X_test,
-        "y_train": y_train,
-        "y_val": y_val,
-        "y_test": y_test,
-        "raw_train": raw_train,
-        "raw_val": raw_val,
-        "raw_test": raw_test,
+        "X_train": X_enc.iloc[:train_end],
+        "X_val": X_enc.iloc[train_end:val_end],
+        "X_test": X_enc.iloc[val_end:],
+        "y_train": y[:train_end],
+        "y_val": y[train_end:val_end],
+        "y_test": y[val_end:],
+        "raw_train": X_raw.iloc[:train_end],
+        "raw_val": X_raw.iloc[train_end:val_end],
+        "raw_test": X_raw.iloc[val_end:],
         "encoded_names": encoded_names,
         "feature_groups": feature_groups,
     }
@@ -134,6 +183,32 @@ def transform_features(X: pd.DataFrame, mean: list[float], scale: list[float]) -
     mean_arr = np.asarray(mean, dtype="float32")
     scale_arr = np.asarray(scale, dtype="float32")
     return (values - mean_arr) / scale_arr
+
+
+def prepare_scaled_splits(stats: dict | None = None, splits: dict | None = None) -> dict:
+    """Load and standardize train, validation, test, and stacked full-dataset arrays."""
+    stats = load_preprocess_stats() if stats is None else stats
+    splits = load_bike_splits() if splits is None else splits
+    encoded_names = stats["encoded_names"]
+    feature_groups = stats["feature_groups"]
+    logical_names = list(feature_groups.keys())
+
+    X_train_scaled = transform_features(splits["X_train"][encoded_names], stats["mean"], stats["scale"])
+    X_val_scaled = transform_features(splits["X_val"][encoded_names], stats["mean"], stats["scale"])
+    X_test_scaled = transform_features(splits["X_test"][encoded_names], stats["mean"], stats["scale"])
+    X_all_scaled = np.vstack([X_train_scaled, X_val_scaled, X_test_scaled])
+
+    return {
+        "stats": stats,
+        "splits": splits,
+        "encoded_names": encoded_names,
+        "feature_groups": feature_groups,
+        "logical_names": logical_names,
+        "X_train_scaled": X_train_scaled,
+        "X_val_scaled": X_val_scaled,
+        "X_test_scaled": X_test_scaled,
+        "X_all_scaled": X_all_scaled,
+    }
 
 
 def load_trained_model(input_dim: int, weights_path: Path = WEIGHTS_PATH) -> BikeRentalDNN:
@@ -247,24 +322,6 @@ def compute_input_gradients(
         grad = torch.autograd.grad(out, bx)[0]
         chunks.append(grad.detach().numpy().astype("float32"))
     return np.vstack(chunks)
-
-
-def group_input_gradients(
-    raw_grads: np.ndarray,
-    encoded_names: list[str],
-    feature_groups: dict[str, list[str]],
-) -> tuple[np.ndarray, list[str]]:
-    """Aggregate raw gradients: signed df/dx for scalars, L2 norm for cyclical (sin, cos) pairs."""
-    col_to_idx = {name: i for i, name in enumerate(encoded_names)}
-    logical_names = list(feature_groups.keys())
-    grouped = np.zeros((raw_grads.shape[0], len(logical_names)), dtype="float32")
-    for j, name in enumerate(logical_names):
-        indices = [col_to_idx[c] for c in feature_groups[name]]
-        if len(indices) == 1:
-            grouped[:, j] = raw_grads[:, indices[0]]
-        else:
-            grouped[:, j] = np.sqrt((raw_grads[:, indices] ** 2).sum(axis=1))
-    return grouped, logical_names
 
 
 def compute_smoothgrad_x_input_mc(
@@ -389,8 +446,6 @@ def _activation_local_derivative(act_mod: nn.Module, z: torch.Tensor) -> torch.T
     if isinstance(act_mod, nn.ELU):
         alpha = getattr(act_mod, "alpha", 1.0)
         return torch.where(z > 0, torch.ones_like(z), alpha * torch.exp(torch.clamp(z, max=20.0)))
-    if isinstance(act_mod, nn.Tanh):
-        return 1.0 - torch.tanh(z) ** 2
     raise ValueError(f"Unsupported activation module for DeepLIFT: {type(act_mod).__name__}")
 
 
@@ -450,6 +505,236 @@ def compute_deeplift_attributions(
     return np.vstack(chunks)
 
 
+def preview_interval_bounds(
+    baseline_attr_df: pd.DataFrame,
+    bounds: dict[str, tuple[float, float]],
+    logical_names: list[str],
+    weights_dir: Path,
+) -> tuple[pd.DataFrame, np.ndarray, np.ndarray, np.ndarray]:
+    """Persist bounds JSON and build the 25th-75th percentile comparison preview."""
+    weights_dir.mkdir(parents=True, exist_ok=True)
+    with (weights_dir / "attribution_bounds.json").open("w", encoding="utf-8") as f:
+        json.dump(bounds, f, indent=2)
+
+    lower_np = np.array([bounds[f][0] for f in logical_names], dtype="float32")
+    upper_np = np.array([bounds[f][1] for f in logical_names], dtype="float32")
+    base_np = baseline_attr_df[logical_names].to_numpy(dtype="float32")
+    base_in = ((base_np >= lower_np) & (base_np <= upper_np)).mean(axis=0) * 100.0
+    base_all12 = float(((base_np >= lower_np) & (base_np <= upper_np)).all(axis=1).mean() * 100.0)
+    print(f"Baseline compliance -> mean per-feature: {base_in.mean():.1f}% | all-12-in-bounds rows: {base_all12:.1f}%")
+
+    preview_df = pd.DataFrame({
+        "feature": logical_names,
+        "lower_bound": lower_np,
+        "upper_bound": upper_np,
+        "base_p25": baseline_attr_df[logical_names].quantile(0.25).round(2).to_numpy(),
+        "base_p75": baseline_attr_df[logical_names].quantile(0.75).round(2).to_numpy(),
+        "base_in_bounds_%": base_in.round(1),
+    })
+    return preview_df, lower_np, upper_np, base_in
+
+
+def raw_interval_violation(grouped_attr: torch.Tensor, lower_t: torch.Tensor, upper_t: torch.Tensor) -> torch.Tensor:
+    """Compute unweighted raw interval hinge L_interval in attribution units."""
+    return (F.relu(lower_t - grouped_attr) + F.relu(grouped_attr - upper_t)).mean()
+
+
+def bounded_interval_loss(
+    grouped_attr: torch.Tensor,
+    lower_t: torch.Tensor,
+    upper_t: torch.Tensor,
+    feature_weights: torch.Tensor,
+    tau: float = 0.08,
+    alpha: float = 0.08,
+) -> torch.Tensor:
+    """Normalized bounded rational + gentle tail penalty maximizing rows in [l_i, u_i] with low MAPE impact."""
+    width_t = torch.clamp(upper_t - lower_t, min=1.0)
+    vn = (F.relu(lower_t - grouped_attr) + F.relu(grouped_attr - upper_t)) / width_t
+    return (feature_weights * (vn / (vn + tau) + alpha * vn)).mean()
+
+
+def train_interval_guided(
+    model: BikeRentalDNN,
+    data: dict,
+    bounds: dict[str, tuple[float, float]],
+    attr_fn: Callable[[BikeRentalDNN, torch.Tensor, bool, int], torch.Tensor],
+    model_name: str,
+    weights_path: Path,
+    outputs_dir: Path,
+    lambda_attr: float = 0.50,
+    tau: float = 0.08,
+    alpha: float = 0.08,
+    warmup_epochs: int = 10,
+    ckpt_bonus: float = 0.03,
+    feature_weights: Sequence[float] = DEFAULT_GUIDANCE_WEIGHTS,
+    epochs: int = 180,
+    batch_size: int = 256,
+    lr: float = 2e-3,
+    weight_decay: float = 1e-2,
+    seed: int = 42,
+) -> BikeRentalDNN:
+    """Train BikeRentalDNN with joint task and attribution interval regularization."""
+    logical_names = data["logical_names"]
+    splits = data["splits"]
+    lower_t = torch.tensor([bounds[f][0] for f in logical_names], dtype=torch.float32)
+    upper_t = torch.tensor([bounds[f][1] for f in logical_names], dtype=torch.float32)
+    weights_t = torch.tensor(feature_weights, dtype=torch.float32)
+
+    X_val_t = torch.tensor(data["X_val_scaled"], dtype=torch.float32)
+    y_val_np = splits["y_val"]
+    y_val_t = torch.tensor(y_val_np, dtype=torch.float32).unsqueeze(1)
+
+    dataset = TensorDataset(
+        torch.tensor(data["X_train_scaled"], dtype=torch.float32),
+        torch.tensor(splits["y_train"], dtype=torch.float32).unsqueeze(1),
+    )
+    loader = DataLoader(dataset, batch_size=batch_size, shuffle=True)
+
+    optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs, eta_min=1e-5)
+
+    min_ckpt_ep = max(warmup_epochs + 10, 25)
+    best_val_score = float("inf")
+    best_state = copy.deepcopy(model.state_dict())
+    history_rows = []
+    epoch_times = []
+
+    for epoch in range(1, epochs + 1):
+        epoch_start = time.perf_counter()
+        lam_ep = lambda_attr * min(1.0, epoch / warmup_epochs) if warmup_epochs > 0 else lambda_attr
+        model.train()
+        total_task = 0.0
+        total_attr = 0.0
+        for bx, by in loader:
+            optimizer.zero_grad()
+            preds = model(bx)
+            task_loss = relative_hybrid_loss(preds, by)
+            # Evaluate attributions cleanly without stochastic dropout noise during training updates.
+            model.eval()
+            grouped_attr = attr_fn(model, bx, True, epoch)
+            model.train()
+            attr_loss = bounded_interval_loss(grouped_attr, lower_t, upper_t, weights_t, tau=tau, alpha=alpha)
+            loss = task_loss + lam_ep * attr_loss
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
+            optimizer.step()
+
+            total_task += task_loss.item() * len(bx)
+            total_attr += attr_loss.item() * len(bx)
+
+        current_lr = optimizer.param_groups[0]["lr"]
+        scheduler.step()
+
+        model.eval()
+        with torch.no_grad():
+            val_preds_t = model(X_val_t)
+            val_task_loss = relative_hybrid_loss(val_preds_t, y_val_t).item()
+            val_preds_np = val_preds_t.squeeze(1).numpy()
+
+        val_attr = attr_fn(model, X_val_t, False, epoch).detach()
+        val_attr_loss = bounded_interval_loss(val_attr, lower_t, upper_t, weights_t, tau=tau, alpha=alpha).item()
+        val_raw_viol = raw_interval_violation(val_attr, lower_t, upper_t).item()
+        val_in_rate = ((val_attr >= lower_t) & (val_attr <= upper_t)).float().mean().item()
+
+        val_rmse = float(root_mean_squared_error(y_val_np, val_preds_np))
+        val_mae = float(mean_absolute_error(y_val_np, val_preds_np))
+        val_mape = float(mean_absolute_percentage_error(y_val_np, val_preds_np) * 100.0)
+        val_r2 = float(r2_score(y_val_np, val_preds_np))
+        val_score = (val_mape / 100.0) + (val_rmse / 500.0) - ckpt_bonus * val_in_rate
+        is_best = epoch >= min_ckpt_ep and val_score < best_val_score
+        if is_best:
+            best_val_score = val_score
+            best_state = copy.deepcopy(model.state_dict())
+
+        avg_task = total_task / len(dataset)
+        avg_attr = total_attr / len(dataset)
+        epoch_time = time.perf_counter() - epoch_start
+        epoch_times.append(epoch_time)
+        history_rows.append({
+            "model_name": model_name,
+            "lambda_attr": lambda_attr,
+            "effective_lambda": round(lam_ep, 6),
+            "tau": tau,
+            "alpha": alpha,
+            "epochs": epochs,
+            "batch_size": batch_size,
+            "lr": lr,
+            "weight_decay": weight_decay,
+            "seed": seed,
+            "epoch": epoch,
+            "epoch_time_sec": round(epoch_time, 6),
+            "current_lr": round(current_lr, 8),
+            "train_task_loss": round(avg_task, 4),
+            "train_attr_loss": round(avg_attr, 4),
+            "train_total_loss": round(avg_task + lam_ep * avg_attr, 4),
+            "val_task_loss": round(val_task_loss, 4),
+            "val_attr_loss": round(val_attr_loss, 4),
+            "val_raw_violation": round(val_raw_viol, 4),
+            "val_in_bounds_rate": round(val_in_rate * 100.0, 2),
+            "val_rmse": round(val_rmse, 4),
+            "val_mae": round(val_mae, 4),
+            "val_mape": round(val_mape, 4),
+            "val_r2": round(val_r2, 4),
+            "is_best_val": is_best,
+        })
+
+        if epoch == 1 or epoch % 30 == 0:
+            print(
+                f"Epoch {epoch:3d}/{epochs} | Task: {avg_task:.4f} | AttrLoss: {avg_attr:.3f} | "
+                f"Val MAPE: {val_mape:.2f}% | Val In: {val_in_rate * 100.0:.1f}% | Time: {epoch_time:.4f}s"
+            )
+
+    model.load_state_dict(best_state)
+    weights_path.parent.mkdir(parents=True, exist_ok=True)
+    torch.save(model.state_dict(), weights_path)
+    print(f"Saved guided weights -> {weights_path}")
+
+    outputs_dir.mkdir(parents=True, exist_ok=True)
+    history_path = outputs_dir / "guided_training_history.csv"
+    pd.DataFrame(history_rows).to_csv(history_path, index=False)
+    print(f"Saved guided training metrics -> {history_path}")
+    mean_epoch_time = sum(epoch_times) / len(epoch_times)
+    print(f"Mean epoch time: {mean_epoch_time:.4f}s ({mean_epoch_time * 1000.0:.2f} ms)")
+    return model
+
+
+def evaluate_interval_compliance(
+    baseline_attr_np: np.ndarray,
+    guided_attr_np: np.ndarray,
+    bounds: dict[str, tuple[float, float]],
+    logical_names: list[str],
+    outputs_dir: Path,
+) -> pd.DataFrame:
+    """Compute and persist per-feature and overall [l_i, u_i] interval compliance metrics."""
+    lower_np = np.array([bounds[f][0] for f in logical_names], dtype="float32")
+    upper_np = np.array([bounds[f][1] for f in logical_names], dtype="float32")
+
+    base_mask = (baseline_attr_np >= lower_np) & (baseline_attr_np <= upper_np)
+    guided_mask = (guided_attr_np >= lower_np) & (guided_attr_np <= upper_np)
+    base_in = base_mask.mean(axis=0) * 100.0
+    guided_in = guided_mask.mean(axis=0) * 100.0
+
+    base_viol = (np.maximum(0.0, lower_np - baseline_attr_np) + np.maximum(0.0, baseline_attr_np - upper_np)).mean(axis=0)
+    guided_viol = (np.maximum(0.0, lower_np - guided_attr_np) + np.maximum(0.0, guided_attr_np - upper_np)).mean(axis=0)
+
+    compliance_df = pd.DataFrame({
+        "feature": logical_names,
+        "lower_bound": lower_np,
+        "upper_bound": upper_np,
+        "base_in_bounds_%": base_in.round(1),
+        "guided_in_bounds_%": guided_in.round(1),
+        "base_mean_violation": base_viol.round(2),
+        "guided_mean_violation": guided_viol.round(2),
+    })
+    outputs_dir.mkdir(parents=True, exist_ok=True)
+    compliance_df.to_csv(outputs_dir / "interval_bounds_summary.csv", index=False)
+
+    print(f"Overall in-bounds rate: {base_in.mean():.1f}% (baseline) -> {guided_in.mean():.1f}% (guided)")
+    print(f"All-12-features row compliance: {base_mask.all(axis=1).mean() * 100.0:.1f}% (baseline) -> {guided_mask.all(axis=1).mean() * 100.0:.1f}% (guided)")
+    print(f"Overall mean interval violation: {base_viol.mean():.3f} (baseline) -> {guided_viol.mean():.3f} (guided)")
+    return compliance_df
+
+
 def save_and_plot_attribution_histograms(
     raw_attr: np.ndarray,
     encoded_names: list[str],
@@ -468,7 +753,7 @@ def save_and_plot_attribution_histograms(
     if group_mode == "l2_cyclical":
         grouped_attr, logical_names = group_input_gradients(raw_attr, encoded_names, feature_groups)
     else:
-        grouped_attr, logical_names = group_shap_values(raw_attr, encoded_names, feature_groups)
+        grouped_attr, logical_names = group_attributions(raw_attr, encoded_names, feature_groups)
     attr_df = pd.DataFrame(grouped_attr, columns=logical_names)
 
     output_dir.mkdir(parents=True, exist_ok=True)
