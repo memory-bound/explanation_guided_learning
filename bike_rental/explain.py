@@ -14,7 +14,7 @@ import numpy as np
 import shap
 import torch
 
-from bike_rental.model import (
+from bike_rental.utils import (
     OUTPUTS_DIR,
     group_shap_values,
     load_bike_splits,
